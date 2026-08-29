@@ -4,7 +4,7 @@ import numpy as np
 import time
 
 # --- Configurações da Porta Serial ---
-PORTA = 'COM7' 
+PORTA = 'COM8' 
 BAUD = 115200
 
 # --- Dimensões da imagem raw (QVGA) ---
@@ -59,9 +59,7 @@ def comunicar_esp(ser, comando):
         # Lógica para Comandos de Ação Simples (Telemetria)
         if comando in ['C', 'R']:
             inicio_cmd = time.time()
-            # Substituição do range estático por controle temporal (Timeout global de 3s)
             while time.time() - inicio_cmd < 3.0:
-                # Drena rapidamente tudo que está na fila para liberar o TX do ESP32
                 while ser.in_waiting > 0:
                     resposta = ser.readline().decode('utf-8', errors='ignore').strip()
                     if "DONE:" in resposta:
@@ -70,85 +68,93 @@ def comunicar_esp(ser, comando):
                     elif resposta:
                         print(f"[RX] {resposta}")
                 
-                # Pequeno sleep apenas se o buffer estiver VAZIO, para otimização de CPU local
                 if ser.in_waiting == 0:
                     time.sleep(0.01)
                 
-        # Lógica para Download de Imagem (Comandos de 0 a 9)
+        # Lógica para Download de Imagem do SD (Comandos de 0 a 9)
         elif comando.isdigit():
             header = ""
             print("[INFO] Aguardando sincronização com o ESP32...")
             
             inicio_sync = time.time()
-            # Busca pelo cabeçalho drenando ativamente as linhas sem causar bloqueio de I/O
+            # Busca pelo cabeçalho START_STORAGE drenando as linhas sem bloqueio
             while time.time() - inicio_sync < 5.0: 
                 while ser.in_waiting > 0:
                     linha = ser.readline().decode('utf-8', errors='ignore').strip()
                     
-                    if linha.startswith("START"):
+                    if linha.startswith("START_STORAGE") or linha.startswith("ERR:NOT_FOUND"):
                         header = linha
-                        break  # Sai do loop interno ao achar o cabeçalho
+                        break  
                     
                     elif linha:
                         print(f"\033[93m[ESP32 LOG] {linha}\033[0m")
                 
                 if header:
-                    break # Sai do loop externo
+                    break
                     
                 if ser.in_waiting == 0:
                     time.sleep(0.01)
-        
-            # Início do processamento caso o cabeçalho seja validado
-            if header.startswith("START"):
-                partes = header.split(":")
-                tamanho_total = int(partes[2])
-                
-                # Exibição da telemetria guardada no Log
-                if len(partes) > 3:
-                    dados_missao = ":".join(partes[3:])
-                    print(f"\033[96m[LOG DA FOTO {comando}] {dados_missao}\033[0m")
-                else:
-                    print(f"[LOG DA FOTO {comando}] Sem metadados disponíveis.")
+            
+            # Tratamento caso o arquivo não exista no SD
+            if header == "ERR:NOT_FOUND":
+                print(f"[ERRO] A imagem {comando}.jpg não foi encontrada no cartão SD do ESP32.")
+                return None
 
-                print(f"[INFO] Recebendo imagem bruta de {tamanho_total} bytes...")
+            # Início do processamento caso o cabeçalho seja validado
+            if header.startswith("START_STORAGE"):
+                # Exemplo de header: START_STORAGE:0:9761:TIPO:TRIANGULO, CID:0, TID:0, Size:9761, TS:12.345
+                # O formato exato gerado pelo printf do C++: Serial.printf("START_STORAGE:%d:%zu:%s\n", index, size, missionData.c_str());
+                # Como missionData pode conter vírgulas e dois-pontos, vamos fatiar com cuidado:
+                # O primeiro split por ':' nos dá [START_STORAGE, index, size, rest_of_missionData...]
                 
-                dados_brutos = bytearray()
-                inicio_download = time.time()
-                
-                # Download binário contínuo otimizado
-                while len(dados_brutos) < tamanho_total:
-                    faltam = tamanho_total - len(dados_brutos)
+                partes = header.split(":", 3) # Divide em no máximo 4 partes para preservar a string de missão
+                if len(partes) >= 3:
+                    indice_arq = partes[1]
+                    tamanho_total = int(partes[2])
                     
-                    # O método ser.read() bloqueia de forma nativa e super eficiente na camada C do SO
-                    # até ler 'faltam' bytes ou até o timeout expirar. 
-                    # Isso anula o gargalo de velocidade imposto pelo interpretador Python.
-                    chunk = ser.read(faltam) 
-                    if chunk:
-                        dados_brutos.extend(chunk)
-                    
-                    if time.time() - inicio_download > 15:
-                        print(f"[ERRO] Timeout. Recebidos {len(dados_brutos)}/{tamanho_total} bytes.")
-                        break
-                        
-                # Processamento e montagem da matriz de pixels
-                if len(dados_brutos) == tamanho_total:
-                    # Limpeza residual rápida de qualquer quebra de linha ou END_FRAME final
-                    time.sleep(0.05) 
-                    if ser.in_waiting > 0:
-                        ser.read_until(b"END_FRAME\n")
-                        
-                    print("[OK] Download concluído. Decodificando matriz JPEG/Grayscale...")
-                    
-                    nparr = np.frombuffer(dados_brutos, dtype=np.uint8)
-                    img_decodificada = cv2.imdecode(nparr, cv2.IMREAD_UNCHANGED)
-                    
-                    if img_decodificada is not None:
-                        h, w = img_decodificada.shape[:2]
-                        print(f"[INFO] Imagem decodificada com sucesso. Resolução lida: {w}x{h}")
+                    if len(partes) > 3:
+                        dados_missao = partes[3]
+                        print(f"\033[96m[LOG DA FOTO {indice_arq}] {dados_missao}\033[0m")
                     else:
-                        print(f"[ERRO] Falha dimensional ou de decodificação. O array de {len(nparr)} bytes está corrompido ou não possui formato suportado.")
+                        print(f"[LOG DA FOTO {comando}] Sem metadados disponíveis.")
+
+                    print(f"[INFO] Recebendo imagem bruta de {tamanho_total} bytes...")
+                    
+                    dados_brutos = bytearray()
+                    inicio_download = time.time()
+                    
+                    # Download binário contínuo otimizado
+                    while len(dados_brutos) < tamanho_total:
+                        faltam = tamanho_total - len(dados_brutos)
+                        chunk = ser.read(faltam) 
+                        if chunk:
+                            dados_brutos.extend(chunk)
+                        
+                        if time.time() - inicio_download > 15:
+                            print(f"[ERRO] Timeout. Recebidos {len(dados_brutos)}/{tamanho_total} bytes.")
+                            break
+                            
+                    # Processamento e montagem da matriz de pixels
+                    if len(dados_brutos) == tamanho_total:
+                        # Limpeza da quebra de linha final e marcação END_FRAME
+                        time.sleep(0.05) 
+                        if ser.in_waiting > 0:
+                            ser.read_until(b"END_FRAME\n")
+                            
+                        print("[OK] Download concluído. Decodificando matriz JPEG/Grayscale...")
+                        
+                        nparr = np.frombuffer(dados_brutos, dtype=np.uint8)
+                        img_decodificada = cv2.imdecode(nparr, cv2.IMREAD_UNCHANGED)
+                        
+                        if img_decodificada is not None:
+                            h, w = img_decodificada.shape[:2]
+                            print(f"[INFO] Imagem decodificada com sucesso. Resolução lida: {w}x{h}")
+                        else:
+                            print(f"[ERRO] Falha de decodificação. O array de {len(nparr)} bytes está corrompido.")
+                else:
+                    print("[ERRO] Cabeçalho corrompido.")
             else:
-                print("[ERRO] Cabeçalho de imagem não encontrado. Analise os logs do ESP32 acima.")
+                print("[ERRO] Cabeçalho de imagem não encontrado ou arquivo inexistente.")
                 
     except Exception as e:
         print(f"[ERRO] Falha de I/O na porta serial: {e}")
@@ -156,18 +162,14 @@ def comunicar_esp(ser, comando):
     return img_decodificada
 
 def main():
-    """
-    Função principal que gerencia o ciclo de vida da serial e a interface com o usuário.
-    """
     print("=" * 40)
     print("   VISUALIZADOR E CONTROLE VANTsat   ")
     print("=" * 40)
     print("COMANDOS:\n[C] Capturar Foto\n[R] Resetar Missão\n[0-9] Baixar Foto do SD\n[Q] Sair")
     
-    # 1. Abre a conexão uma única vez no início do programa
     ser = conectar_serial()
     if not ser:
-        return # Encerra o script se não conseguir abrir a porta
+        return 
 
     while True:
         cmd = input("\nDigite o comando >> ").strip().upper()
@@ -177,7 +179,6 @@ def main():
             break
             
         elif cmd in ['C', 'R'] or (cmd.isdigit() and 0 <= int(cmd) <= 9):
-            # 2. Passa o objeto serial aberto para a função de comunicação
             img = comunicar_esp(ser, cmd)
             
             if img is not None:
@@ -186,7 +187,6 @@ def main():
         else:
             print("[!] Comando não reconhecido. Tente novamente.")
             
-    # 3. Liberação de Hardware ao sair do loop principal
     if ser and ser.is_open:
         ser.close()
         print(f"[SISTEMA] Conexão {PORTA} fechada com segurança.")

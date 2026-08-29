@@ -142,7 +142,6 @@ void setup() {
     Serial.println("\n--- VANTsat TX (XIAO ESP32S3 SENSE): ONLINE ---");
 }
 
-
 void loop() {
     if (!missionFinished) {
         crtp_update();// Manutenção do CRTP durante a missão
@@ -156,6 +155,7 @@ void loop() {
         if (!testStarted) {
             resetMission();// Apaga dos dados da missão anterior no SD
             TakeOff();// Modo inicialização de voo thrust = 45000
+            Serial.println("Take Off");
 
             // 5000ms para envio de CRTP
             unsigned long takeoff_start = millis();
@@ -184,49 +184,11 @@ void loop() {
             }
         }
         // ---------------------------------------------------------
-        // NOVO: Laço de Centralização 
-        // ---------------------------------------------------------
-        if (imageFound == "TRIANGULO" || imageFound == "QUADRADO") {
-            
-            int posCode = -1;
-            
-            // 1. Obtém o ponteiro do frame buffer diretamente da câmera
-            camera_fb_t *fb = esp_camera_fb_get();
-            if (fb != NULL) {
-                posCode = processCentralization(fb, imageFound);
-                esp_camera_fb_return(fb); // Devolve o buffer imediatamente após o uso
-            }
-            
-            
-            // Loop de correção até zerar o erro espacial (posCode == 0)
-            while (posCode != 0 && posCode != -1) {
-                CentralizeDrone(posCode);
-                Serial.println("Centralização");
-                
-                unsigned long centralize_start = millis();
-                while (millis() - centralize_start < 300) {
-                    crtp_update(); 
-                }
-                
-                // 2. Captura novo frame para recalcular e fechar a malha
-                fb = esp_camera_fb_get();
-                if (fb != NULL) {
-                    posCode = processCentralization(fb, imageFound);
-                    esp_camera_fb_return(fb); 
-                }
-            }
-            
-            Hover();
-            unsigned long stop_inertia_start = millis();
-            while (millis() - stop_inertia_start < 500) {
-                crtp_update();
-            }
-        }
-        // ---------------------------------------------------------
         // Execução dos comandos CRTP
         // ---------------------------------------------------------
         if (imageFound == "TRIANGULO") {
             Moving(); // Define pitch = -15.0
+            Serial.println("Moving");
             
             // 5000ms para envio de CRTP
             unsigned long moving_start = millis();
